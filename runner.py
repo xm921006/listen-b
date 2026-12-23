@@ -267,6 +267,18 @@ class WebCli:
             self.s.headers["Cookie"] = old_cookie
         return r
 
+    def like_song_w(self, song_id):
+        """weapi 红心/喜欢歌曲（点赞回落通道）。Binaryify like.js 权威形状：
+        POST /weapi/radio/like?alg=itembased&trackId=<id>&time=25，data={trackId, like:'true'}。"""
+        return self.post(BASE_URL + "/weapi/radio/like?alg=itembased&trackId=%s&time=25" % song_id,
+                         {"trackId": str(song_id), "like": "true"})
+
+    def sub_playlist_w(self, pid):
+        """weapi 收藏歌单（收藏回落通道）。Binaryify playlist_subscribe.js 权威形状：
+        POST /weapi/playlist/subscribe，data={id}。"""
+        return self.post(BASE_URL + "/weapi/playlist/subscribe",
+                         {"id": str(pid), "csrf_token": ""})
+
     def send_event(self, content):
         """发布文字动态（C-L2）。"""
         return self.post(BASE_URL + "/weapi/event/submit",
@@ -337,6 +349,34 @@ class EapiCli:
         text = json.dumps({"threadId": "R_SO_4_" + str(song_id), "content": content,
                            "e_r": True, "header": "{}"}, separators=(",", ":"))
         raw = self.post(url, "/api/resource/comments/add", text)
+        if raw is None:
+            return {"code": "net_err"}
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {"code": "bad_json", "_raw": str(raw)[:80]}
+
+    def like_song(self, song_id):
+        """eapi 红心/喜欢歌曲（C-L1 主通道）。权威形状（Binaryify like.js）：
+        weapi /weapi/radio/like?alg=itembased&trackId=<id>&time=25 data={trackId,like}；
+        eapi 对应 path=/api/radio/like。"""
+        url = "%s/eapi/radio/like?alg=itembased&trackId=%s&time=25" % (I3_URL, song_id)
+        text = json.dumps({"trackId": str(song_id), "like": "true", "time": "25",
+                           "e_r": True, "header": "{}"}, separators=(",", ":"))
+        raw = self.post(url, "/api/radio/like", text)
+        if raw is None:
+            return {"code": "net_err"}
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {"code": "bad_json", "_raw": str(raw)[:80]}
+
+    def sub_playlist(self, pid):
+        """eapi 收藏歌单（C-L1 主通道）。权威形状（Binaryify playlist_subscribe.js）：
+        weapi /weapi/playlist/subscribe data={id}；eapi 对应 path=/api/playlist/subscribe。"""
+        url = "%s/eapi/playlist/subscribe" % I3_URL
+        text = json.dumps({"id": str(pid), "e_r": True, "header": "{}"}, separators=(",", ":"))
+        raw = self.post(url, "/api/playlist/subscribe", text)
         if raw is None:
             return {"code": "net_err"}
         try:
@@ -529,6 +569,22 @@ def bomb_comment(w, e, song, content, stat, uid):
     return _rec(stat, "comment_weapi", w.send_comment(song, content), uid)
 
 
+def bomb_like(w, e, song, stat, uid):
+    """C 组统一红心入口：eapi 主通道 → 非 200 weapi 回落对照（两码分别落 acts）。返回最终 code。"""
+    c = _rec(stat, "like_eapi", e.like_song(song), uid)
+    if c == "200":
+        return c
+    return _rec(stat, "like_weapi", w.like_song_w(song), uid)
+
+
+def bomb_sub(w, e, pid, stat, uid):
+    """C 组统一收藏入口：eapi 主通道 → 非 200 weapi 回落对照。返回最终 code。"""
+    c = _rec(stat, "sub_eapi", e.sub_playlist(pid), uid)
+    if c == "200":
+        return c
+    return _rec(stat, "sub_weapi", w.sub_playlist_w(pid), uid)
+
+
 def mode_bomb(target, stat):
     """C 组：被测号行为轰炸，LEVEL=做到第几级（累加）。任一动作出 RISK_STOP 码立即停该号。"""
     uid = str(target["uid"])
@@ -561,6 +617,16 @@ def mode_bomb(target, stat):
                     log("WARN comment 250（目标歌疑禁评）→ 回落热歌 %s" % fallback_song)
                     c = bomb_comment(w, e, fallback_song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)], stat, uid)
             if c in RISK_STOP:
+                return
+            time.sleep(random.uniform(2, 4))
+        # 12-23 21:00 加：点赞（红心）+ 收藏歌单——用户点名的行为面，同 eapi 优先/weapi 回落模式。
+        # 点赞对象=目标歌（禁评歌照样可红心，正好双测）；收藏对象=热歌榜歌单（重复收藏的拒绝码如实记录）。
+        for i in range(n):
+            if bomb_like(w, e, song, stat, uid) in RISK_STOP:
+                return
+            time.sleep(random.uniform(2, 4))
+        for i in range(n):
+            if bomb_sub(w, e, HOT_PLAYLIST_ID, stat, uid) in RISK_STOP:
                 return
             time.sleep(random.uniform(2, 4))
     if LEVEL >= 2:
@@ -686,37 +752,40 @@ def main():
     log("RUN half=%s shard=%d/%d t=%d target_uid=%s song=%s plays=%d conc=%d (%d 个目标)"
         % (half, shard_i, shard_n, t_idx, mask_uid(target["uid"]), target["song"], plays_n, conc, len(targets)))
 
-    # ---- 阶段2·C/D/E 分流（2026-12-23 17:50）：对 1 个被测号执行，不走监听号池 ----
-    # 纪律（文档 §四）：每组先拿 1 个号试——dispatch 指定 T_IDX 选号，默认 pick_target 轮转。
+    # ---- 阶段2·C/D/E 分流（2026-12-23 17:50）：对被测号执行，不走监听号池 ----
+    # 纪律（文档 §四）：每组先拿 1 个号试——dispatch 指定 T_IDX 选号；T_IDX 缺省=-1 时遍历全部
+    # targets（12-23 21:00 加：全天循环轮转班跑全部 3 号，每号独立统计+独立报告）。
     # 汇报走同一 stress_report 归口（plays.sent=行为/接口调用次数，ext 存分组明细 JSON）。
     if GROUP in ("bomb", "multiip", "edge"):
-        stat = {"total": 1, "ok": 0, "dead": 0, "sent": 0, "play_fail": 0,
-                "dels": 0, "del_err": 0, "codes": {}, "acts": {}}
-        log("MODE=%s level=%d times=%d songs=%d target_uid=%s song=%s"
-            % (GROUP, LEVEL, TIMES, SONGS, mask_uid(target["uid"]), target["song"]))
-        {"bomb": mode_bomb, "multiip": mode_multiip, "edge": mode_edge}[GROUP](target, stat)
-        run_date = os.environ.get("RUN_DATE", "").strip() or bj_now().date().isoformat()
-        payload = {
-            "date": run_date, "half": half, "run_idx": run_idx,
-            "target_uid": str(target["uid"]), "target_song": str(target["song"]),
-            "group": GROUP,
-            "listeners": {"total": stat["total"], "ok": stat["ok"], "dead": stat["dead"]},
-            "plays": {"sent": stat["sent"], "fail": stat["play_fail"], "codes": stat["codes"]},
-            "conc": 1, "wait": "-",
-            "dels": 0, "del_err": 0,
-            "ext": json.dumps({"group": GROUP, "level": LEVEL, "times": TIMES,
-                               "songs": SONGS, "acts": stat["acts"]}, ensure_ascii=False),
-            # 12-23 18:52 修：mode 班 shard 用组名（不再共用 0）——shard 是 TEXT 主键成分，
-            # 三班同 (day,target,half,0) 会 ON CONFLICT 互相覆盖（首跑实证：只剩 edge 一行）。
-            "shard": GROUP, "nshards": shard_n, "test": smoke,
-        }
-        log("SUMMARY %s" % json.dumps({k: v for k, v in payload.items()
-                                       if k not in ("target_uid", "ext")}, ensure_ascii=False))
-        post_report(payload)
-        risk_total = sum(v for c, v in stat["codes"].items() if c in RISK_CODES)
-        if risk_total >= RISK_ABORT_SHARD:
-            log("ABORT_SHARD 风控码累计=%d ≥ %d" % (risk_total, RISK_ABORT_SHARD))
-            sys.exit(1)
+        sel = [targets[t_idx]] if 0 <= t_idx < len(targets) else targets
+        for target in sel:
+            stat = {"total": 1, "ok": 0, "dead": 0, "sent": 0, "play_fail": 0,
+                    "dels": 0, "del_err": 0, "codes": {}, "acts": {}}
+            log("MODE=%s level=%d times=%d songs=%d target_uid=%s song=%s"
+                % (GROUP, LEVEL, TIMES, SONGS, mask_uid(target["uid"]), target["song"]))
+            {"bomb": mode_bomb, "multiip": mode_multiip, "edge": mode_edge}[GROUP](target, stat)
+            run_date = os.environ.get("RUN_DATE", "").strip() or bj_now().date().isoformat()
+            payload = {
+                "date": run_date, "half": half, "run_idx": run_idx,
+                "target_uid": str(target["uid"]), "target_song": str(target["song"]),
+                "group": GROUP,
+                "listeners": {"total": stat["total"], "ok": stat["ok"], "dead": stat["dead"]},
+                "plays": {"sent": stat["sent"], "fail": stat["play_fail"], "codes": stat["codes"]},
+                "conc": 1, "wait": "-",
+                "dels": 0, "del_err": 0,
+                "ext": json.dumps({"group": GROUP, "level": LEVEL, "times": TIMES,
+                                   "songs": SONGS, "acts": stat["acts"]}, ensure_ascii=False),
+                # 12-23 18:52 修：mode 班 shard 用组名（不再共用 0）——shard 是 TEXT 主键成分，
+                # 三班同 (day,target,half,0) 会 ON CONFLICT 互相覆盖（首跑实证：只剩 edge 一行）。
+                "shard": GROUP, "nshards": shard_n, "test": smoke,
+            }
+            log("SUMMARY %s" % json.dumps({k: v for k, v in payload.items()
+                                           if k not in ("target_uid", "ext")}, ensure_ascii=False))
+            post_report(payload)
+            risk_total = sum(v for c, v in stat["codes"].items() if c in RISK_CODES)
+            if risk_total >= RISK_ABORT_SHARD:
+                log("ABORT_SHARD 风控码累计=%d ≥ %d，熔断停全部后续目标" % (risk_total, RISK_ABORT_SHARD))
+                sys.exit(1)
         return
 
     listeners = fetch_listeners([t["uid"] for t in targets])
