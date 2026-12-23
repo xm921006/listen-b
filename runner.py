@@ -279,10 +279,11 @@ class WebCli:
         return self.post(BASE_URL + "/weapi/playlist/subscribe",
                          {"id": str(pid), "csrf_token": ""})
 
-    def send_event(self, content):
-        """发布文字动态（C-L2）。"""
-        return self.post(BASE_URL + "/weapi/event/submit",
-                         {"type": "text", "msg": content, "csrf_token": ""})
+    def send_event(self, song_id, content):
+        """分享歌曲到动态（C-L2）。权威形状 Binaryify share_resource.js：POST /weapi/share/resource，
+        data={type:'song', id, msg}（12-23 实测纯文字 /weapi/event/submit 404 已下架）。"""
+        return self.post(BASE_URL + "/weapi/share/resource",
+                         {"type": "song", "id": str(song_id), "msg": content, "csrf_token": ""})
 
     def follow_user(self, uid):
         """关注用户（C-L3，目标从真实号池里选）。"""
@@ -377,6 +378,21 @@ class EapiCli:
         url = "%s/eapi/playlist/subscribe" % I3_URL
         text = json.dumps({"id": str(pid), "e_r": True, "header": "{}"}, separators=(",", ":"))
         raw = self.post(url, "/api/playlist/subscribe", text)
+        if raw is None:
+            return {"code": "net_err"}
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {"code": "bad_json", "_raw": str(raw)[:80]}
+
+    def share_song(self, song_id, content):
+        """eapi 分享歌曲到动态（C-L2 主通道）。权威形状（Binaryify share_resource.js / chen310 publishEvent）：
+        weapi /weapi/share/resource data={type:'song',id,msg}；eapi 对应 path=/api/share/resource。
+        12-23 21:10 实测纯文字 /weapi/event/submit 404（已下架）→ L2 改「分享歌曲到动态」。"""
+        url = "%s/eapi/share/resource" % I3_URL
+        text = json.dumps({"type": "song", "id": str(song_id), "msg": content,
+                           "e_r": True, "header": "{}"}, separators=(",", ":"))
+        raw = self.post(url, "/api/share/resource", text)
         if raw is None:
             return {"code": "net_err"}
         try:
@@ -578,11 +594,20 @@ def bomb_like(w, e, song, stat, uid):
 
 
 def bomb_sub(w, e, pid, stat, uid):
-    """C 组统一收藏入口：eapi 主通道 → 非 200 weapi 回落对照。返回最终 code。"""
+    """C 组统一收藏入口：eapi 主通道 → 非 200 weapi 回落对照。
+    501=重复收藏（行为已生效，12-23 实证首次 200、后续 501）→ 不回落直接返回。"""
     c = _rec(stat, "sub_eapi", e.sub_playlist(pid), uid)
-    if c == "200":
+    if c in ("200", "501"):
         return c
     return _rec(stat, "sub_weapi", w.sub_playlist_w(pid), uid)
+
+
+def bomb_share(w, e, song, content, stat, uid):
+    """C 组统一分享动态入口：eapi 主通道 → 非 200 weapi 回落对照。返回最终 code。"""
+    c = _rec(stat, "share_eapi", e.share_song(song, content), uid)
+    if c == "200":
+        return c
+    return _rec(stat, "share_weapi", w.send_event(song, content), uid)
 
 
 def mode_bomb(target, stat):
@@ -631,7 +656,7 @@ def mode_bomb(target, stat):
             time.sleep(random.uniform(2, 4))
     if LEVEL >= 2:
         for i in range(n):
-            if _rec(stat, "event", w.send_event(EVENT_TEXTS[i % len(EVENT_TEXTS)]), uid) in RISK_STOP:
+            if bomb_share(w, e, song, EVENT_TEXTS[i % len(EVENT_TEXTS)], stat, uid) in RISK_STOP:
                 return
             time.sleep(random.uniform(2, 4))
     if LEVEL >= 3:
