@@ -329,6 +329,21 @@ class EapiCli:
         except Exception:
             return None
 
+    def add_comment(self, song_id, content):
+        """eapi 手机端发评论（C-L1 主通道）。path=/api/resource/comments/add，threadId=R_SO_4_<songId>。
+        12-23 20:40 实证 weapi 裸 MUSIC_U CK 发评论恒 250（play 同 CK 全 200）→ 主通道改走 eapi
+        （P1 签到同链已验证），weapi 作回落对照。"""
+        url = "%s/eapi/resource/comments/add" % I3_URL
+        text = json.dumps({"threadId": "R_SO_4_" + str(song_id), "content": content,
+                           "e_r": True, "header": "{}"}, separators=(",", ":"))
+        raw = self.post(url, "/api/resource/comments/add", text)
+        if raw is None:
+            return {"code": "net_err"}
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {"code": "bad_json", "_raw": str(raw)[:80]}
+
     def get_week(self, uid):
         url = "%s/eapi/v1/play/record?uid=%s&type=1" % (I3_URL, uid)
         text = json.dumps({"e_r": True, "header": "{}", "type": "1", "uid": str(uid)},
@@ -505,11 +520,21 @@ def _rec(stat, name, r, uid):
     return c
 
 
+def bomb_comment(w, e, song, content, stat, uid):
+    """C 组统一评论入口：eapi 手机端主通道 → 非 200 时 weapi 回落对照（两码分别落 acts）。
+    返回最终采用的 code（供 RISK_STOP 判断）。"""
+    c = _rec(stat, "comment_eapi", e.add_comment(song, content), uid)
+    if c == "200":
+        return c
+    return _rec(stat, "comment_weapi", w.send_comment(song, content), uid)
+
+
 def mode_bomb(target, stat):
     """C 组：被测号行为轰炸，LEVEL=做到第几级（累加）。任一动作出 RISK_STOP 码立即停该号。"""
     uid = str(target["uid"])
     ck = fetch_target_ck(uid)
     w = WebCli(ck)
+    e = EapiCli(ck)
     ok, code, _ = w.alive()
     if not ok:
         stat["dead"] += 1
@@ -522,19 +547,19 @@ def mode_bomb(target, stat):
     if LEVEL >= 1:
         # 评论目标：被测号目标歌可能禁评（12-23 首跑实证 2745126422 total=0 → 250×3），
         # 250=评论被拒时自动回落到热歌榜正常歌重试一次（回落发出去的评论才算有效行为）。
+        # 12-23 20:40 起：eapi 主通道 → 非 200 weapi 回落（bomb_comment），热歌回落同样走 eapi。
         fallback_song = None
         if stat["acts"].get("_fallback_pool"):
             fallback_song = stat["acts"]["_fallback_pool"]
         for i in range(n):
-            r = w.send_comment(song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)])
-            c = _rec(stat, "comment", r, uid)
+            c = bomb_comment(w, e, song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)], stat, uid)
             if c == "250" and not fallback_song:
                 hot = w.hot_track_ids(30)
                 if hot:
                     fallback_song = hot[i % len(hot)]
                     stat["acts"]["comment_fallback_song"] = fallback_song
                     log("WARN comment 250（目标歌疑禁评）→ 回落热歌 %s" % fallback_song)
-                    c = _rec(stat, "comment", w.send_comment(fallback_song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)]), uid)
+                    c = bomb_comment(w, e, fallback_song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)], stat, uid)
             if c in RISK_STOP:
                 return
             time.sleep(random.uniform(2, 4))
@@ -550,7 +575,7 @@ def mode_bomb(target, stat):
                 if _rec(stat, "follow", w.follow_user(tu), uid) in RISK_STOP:
                     return
                 time.sleep(random.uniform(2, 4))
-            if _rec(stat, "comment", w.send_comment(song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)]), uid) in RISK_STOP:
+            if bomb_comment(w, e, song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)], stat, uid) in RISK_STOP:
                 return
             time.sleep(random.uniform(2, 4))
     if LEVEL >= 4:
