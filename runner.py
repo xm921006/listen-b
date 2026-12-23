@@ -253,6 +253,9 @@ def post_report(payload):
         except Exception as e:
             log("WARN report net: %s" % str(e)[:100])
         time.sleep(3 + 3 * i)
+    # 2026-12-23 加固：上报失败只在日志打 WARN 容易没人看（首日冒烟 404×3 实锤），
+    # 补一条 GitHub Actions 原生警告标注，run 页面直接黄标可见。
+    print("::warning::stress_report 上报连续 3 次失败，本片数据未归口（数据在上方 SUMMARY 行，勿重复跑片）", flush=True)
     return False
 
 
