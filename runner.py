@@ -147,9 +147,10 @@ def fetch_target_ck(uid):
 
 
 def fetch_pool_uids(n=50):
-    """C 组关注/私信对象：从号池随机捞 n 个真实 uid（关注真实存在的号，行为才像真违规）。"""
+    """C 组关注/私信对象：从报废池（isolated=1 到期隔离号）随机捞 n 个真实 uid。
+    ⛔不碰在役号——私信/关注会落到对方消息中心，在役号必须保干净（12-23 17:33 拍板纪律）。"""
     rows = d1_query("SELECT uid FROM accounts WHERE ck IS NOT NULL AND ck <> '' "
-                    "ORDER BY RANDOM() LIMIT ?", [int(n)])
+                    "AND isolated=1 ORDER BY RANDOM() LIMIT ?", [int(n)])
     return [str(r["uid"]) for r in rows if r.get("uid")]
 
 
