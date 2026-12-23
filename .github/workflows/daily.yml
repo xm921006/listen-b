@@ -6,6 +6,8 @@ name: daily-audio
 #   不分班不等固定时刻。每监听号对每个被测号各播 plays 次（默认 50 → 每目标约 12500 次/天）；
 #   要加压直接 dispatch plays=100/150，不用改代码（runner 动态分片守卫会按 plays 算 job 容量）。
 #   date=开闸日归属（跨零点的分片也记到开闸日，防日聚合被劈成两半）。
+# 2026-12-23 阶段2：conc=同一 CK 同时开的播放流数（A 并发组，1=串行基线）；
+#   wait=上报等待区间秒 "lo-hi"（B 时长造假组，如 1-3；空=用 play_cfg 与主任务同源）。
 on:
   workflow_dispatch:
     inputs:
@@ -15,6 +17,14 @@ on:
         default: '50'
       date:
         description: '归属日期（北京时间 YYYY-MM-DD，空=运行时现算）'
+        required: false
+        default: ''
+      conc:
+        description: 'A组并发：同一CK同时开几条播放流（1=串行基线）'
+        required: false
+        default: '1'
+      wait:
+        description: 'B组时长造假：等待区间秒（lo-hi，如 1-3；空=用 play_cfg）'
         required: false
         default: ''
       test_max_listeners:
@@ -44,6 +54,8 @@ jobs:
       REPO_HALF: ${{ vars.REPO_HALF }}
       RUN_DATE: ${{ github.event.inputs.date }}
       PLAYS: ${{ github.event.inputs.plays || '50' }}
+      CONC: ${{ github.event.inputs.conc || '1' }}
+      WAIT: ${{ github.event.inputs.wait || '' }}
       TEST_MAX_LISTENERS: ${{ github.event.inputs.test_max_listeners || 0 }}
       TEST_PLAYS: ${{ github.event.inputs.test_plays || 0 }}
       CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}

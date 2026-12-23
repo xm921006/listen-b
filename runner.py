@@ -18,7 +18,9 @@ import hashlib
 import json
 import os
 import random
+import re
 import sys
+import threading
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -55,6 +57,7 @@ PLAYS_PER_LISTENER = 50        # 每台设备对目标歌的每日播放次数�
 LISTENER_GAP = 4.0             # 设备之间间隔（秒）
 DEL_GAP = 0.6                  # 每次删除间隔（秒）+ 0~0.4 抖动
 MAX_DEL_ROUNDS = 8             # 扫-删-回读最多轮数
+CONC_MAX = 8                   # 2026-12-23 阶段2·A组：并发流上限（同一 CK 同时开的播放流数）
 
 
 def log(msg):
@@ -266,8 +269,11 @@ def pick_target(targets, run_idx):
     return targets[(day_ord * 3 + int(run_idx)) % len(targets)]
 
 
-def one_listener(entry, target, sec_band, plays_n, stat):
-    """单台设备：验活 → 播 N 次 → 清周榜。返回 False 表示设备已死。"""
+def one_listener(entry, target, sec_band, plays_n, stat, conc=1):
+    """单台设备：验活 → 播 N 次 → 清周榜。返回 False 表示设备已死。
+    2026-12-23 阶段2·A组：conc>1 = 同一 CK 同时开 conc 条播放流并发上报（每线程独立
+    Session、同 CK 同设备身份；每流各播 plays_n 次，总量 = conc×plays_n）。线程共享
+    stat 用锁合并，风控码/熔断口径不变；串行路径（conc=1）行为逐行保持原样=对照组。"""
     uid = str(entry["uid"]).strip()
     ck = (entry["ck"] or "").strip()
     song = str(target["song"])
@@ -282,22 +288,60 @@ def one_listener(entry, target, sec_band, plays_n, stat):
     sent = fails = 0
     lo, hi = sec_band
     consec_fail = 0
-    for i in range(plays_n):
-        t = random.randint(lo, hi)
-        time.sleep(t + random.uniform(1, 3))
-        r = w.send_play(song, t)
-        c = str(r.get("code"))
-        sent += 1
-        if c == "200":
-            consec_fail = 0
-        else:
-            fails += 1
-            consec_fail += 1
-            stat["codes"][c] = stat["codes"].get(c, 0) + 1
-            log("WARN play code=%s uid=%s i=%d" % (c, mask_uid(uid), i))
-            if consec_fail >= 5:
-                log("ABORT listener consec_fail=5 uid=%s" % mask_uid(uid))
-                break
+    if conc <= 1:
+        # 原串行基线（阶段2 对照组），行为与 12-23 v2 完全一致
+        for i in range(plays_n):
+            t = random.randint(lo, hi)
+            time.sleep(t + random.uniform(1, 3))
+            r = w.send_play(song, t)
+            c = str(r.get("code"))
+            sent += 1
+            if c == "200":
+                consec_fail = 0
+            else:
+                fails += 1
+                consec_fail += 1
+                stat["codes"][c] = stat["codes"].get(c, 0) + 1
+                log("WARN play code=%s uid=%s i=%d" % (c, mask_uid(uid), i))
+                if consec_fail >= 5:
+                    log("ABORT listener consec_fail=5 uid=%s" % mask_uid(uid))
+                    break
+    else:
+        # A 组并发：同一 CK 同时开 conc 条播放流（12-23 阶段2 文档 §四）
+        slock = threading.Lock()
+        results = [None] * conc
+
+        def _stream(wid):
+            wc = WebCli(ck)  # 同 CK 同设备身份；requests.Session 非线程安全，每线程独立
+            my_sent = my_fail = 0
+            my_consec = 0
+            for i in range(plays_n):
+                t = random.randint(lo, hi)
+                time.sleep(t + random.uniform(1, 3))
+                r = wc.send_play(song, t)
+                c = str(r.get("code"))
+                my_sent += 1
+                if c == "200":
+                    my_consec = 0
+                else:
+                    my_fail += 1
+                    my_consec += 1
+                    with slock:
+                        stat["codes"][c] = stat["codes"].get(c, 0) + 1
+                    log("WARN play code=%s uid=%s w%d i=%d" % (c, mask_uid(uid), wid, i))
+                    if my_consec >= 5:
+                        log("ABORT stream consec_fail=5 uid=%s w%d" % (mask_uid(uid), wid))
+                        break
+            results[wid] = (my_sent, my_fail)
+
+        ths = [threading.Thread(target=_stream, args=(i,), name="play-%d" % i)
+               for i in range(conc)]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join()
+        sent = sum(s for s, f in results if s)
+        fails = sum(f for s, f in results if f)
     stat["sent"] += sent
     stat["play_fail"] += fails
     # 清周榜：扫→删→回读，最多 8 轮收敛
@@ -341,6 +385,10 @@ def main():
     plays_override = int(os.environ.get("PLAYS", "0") or 0)
     plays_n = int(os.environ.get("TEST_PLAYS", "0") or 0) or plays_override or PLAYS_PER_LISTENER
     smoke = bool(test_listeners or int(os.environ.get("TEST_PLAYS", "0") or 0))
+    # 2026-12-23 阶段2：CONC=并发流数（A组，1=串行基线，上限 CONC_MAX）；
+    # WAIT=上报等待区间覆盖（B组时长造假，"lo-hi" 秒，如 1-3；空=与主任务同源 play_cfg）。
+    conc = max(1, min(CONC_MAX, int(os.environ.get("CONC", "1") or 1)))
+    wait_env = (os.environ.get("WAIT") or "").strip()
 
     targets = fetch_targets()
     if not targets:
@@ -350,8 +398,8 @@ def main():
         target = targets[t_idx]
     else:
         target = pick_target(targets, run_idx)
-    log("RUN half=%s shard=%d/%d t=%d target_uid=%s song=%s plays=%d (%d 个目标)"
-        % (half, shard_i, shard_n, t_idx, mask_uid(target["uid"]), target["song"], plays_n, len(targets)))
+    log("RUN half=%s shard=%d/%d t=%d target_uid=%s song=%s plays=%d conc=%d (%d 个目标)"
+        % (half, shard_i, shard_n, t_idx, mask_uid(target["uid"]), target["song"], plays_n, conc, len(targets)))
 
     listeners = fetch_listeners([t["uid"] for t in targets])
     sub = listeners[0::2] if half == "A" else listeners[1::2]
@@ -362,6 +410,7 @@ def main():
         % (len(listeners), half, len(sub), shard_i, shard_n, len(mine)))
     # v2 动态分片守卫：单 job 预算 350min（21000s），每播一次按上限 68s 计（42~65 等待+请求），
     # 留 1000s 余量 → 上限 = 20000/(plays*70)。plays=50 → cap=5~8；plays=100 → cap=2~5。
+    # 阶段2注：conc>1 时每监听号墙钟时间不变（各流并行），cap 公式照旧；总上报量 = plays×conc。
     cap = max(1, int(20000 / (plays_n * 70)))
     if len(mine) > cap:
         raise SystemExit("ABORT 分片过大 n=%d > cap=%d（plays=%d），会超 job 时限，扩分片或降 plays" % (len(mine), cap, plays_n))
@@ -372,11 +421,19 @@ def main():
     stat = {"total": len(mine), "ok": 0, "dead": 0, "sent": 0, "play_fail": 0,
             "dels": 0, "del_err": 0, "codes": {}}
     sec_band = fetch_play_cfg()
-    log("SEC_BAND=%s (kv_misc.play_cfg)" % (sec_band,))
+    wait_src = "kv_misc.play_cfg"
+    if wait_env:
+        m = re.match(r"^(\d{1,4})-(\d{1,4})$", wait_env)
+        if m and int(m.group(1)) <= int(m.group(2)):
+            sec_band = (int(m.group(1)), int(m.group(2)))
+            wait_src = "WAIT override"
+        else:
+            log("WARN WAIT=%r 非法（要 lo-hi 且 lo<=hi），回落 play_cfg" % wait_env)
+    log("SEC_BAND=%s conc=%d (%s)" % (sec_band, conc, wait_src))
 
     risk_total = 0
     for k, entry in enumerate(mine):
-        one_listener(entry, target, sec_band, plays_n, stat)
+        one_listener(entry, target, sec_band, plays_n, stat, conc)
         risk_total = sum(v for c, v in stat["codes"].items() if c in RISK_CODES)
         if risk_total >= RISK_ABORT_SHARD:
             log("ABORT_SHARD 风控码累计=%d ≥ %d，熔断停片" % (risk_total, RISK_ABORT_SHARD))
@@ -393,6 +450,7 @@ def main():
         "target_uid": str(target["uid"]), "target_song": str(target["song"]),
         "listeners": {"total": stat["total"], "ok": stat["ok"], "dead": stat["dead"]},
         "plays": {"sent": stat["sent"], "fail": stat["play_fail"], "codes": stat["codes"]},
+        "conc": conc, "wait": "%d-%d" % sec_band,
         "dels": stat["dels"], "del_err": stat["del_err"],
         "shard": shard_i, "nshards": shard_n, "test": bool(test_listeners or smoke),
     }
