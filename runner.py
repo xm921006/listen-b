@@ -331,18 +331,27 @@ def one_listener(entry, target, sec_band, plays_n, stat):
 
 def main():
     shard_i = int(os.environ.get("SHARD_I", "0"))
-    shard_n = int(os.environ.get("SHARD_N", "20"))
+    shard_n = int(os.environ.get("SHARD_N", "40"))
     run_idx = int(os.environ.get("RUN_IDX", "0"))
+    t_idx = int(os.environ.get("T_IDX", "-1"))
     half = os.environ.get("REPO_HALF", "A").strip().upper()
     test_listeners = int(os.environ.get("TEST_MAX_LISTENERS", "0") or 0)
-    plays_n = int(os.environ.get("TEST_PLAYS", "0") or 0) or PLAYS_PER_LISTENER
+    # 2026-12-23 v2：PLAYS=正式播放次数（CF 凌晨开闸 dispatch 传入，默认 50）；
+    # TEST_PLAYS 只在冒烟时用（优先级最高）。test 标记只看冒烟入参，加压 plays 不算 test。
+    plays_override = int(os.environ.get("PLAYS", "0") or 0)
+    plays_n = int(os.environ.get("TEST_PLAYS", "0") or 0) or plays_override or PLAYS_PER_LISTENER
+    smoke = bool(test_listeners or int(os.environ.get("TEST_PLAYS", "0") or 0))
 
     targets = fetch_targets()
     if not targets:
         raise SystemExit("目标设备清单为空，结束")
-    target = pick_target(targets, run_idx)
-    log("RUN half=%s run=%d target_uid=%s song=%s (%d 个目标参与轮转)"
-        % (half, run_idx, mask_uid(target["uid"]), target["song"], len(targets)))
+    # v2：矩阵带 t 维度（40 分片 × 3 个被测号），T_IDX 直取目标；缺省回退旧轮转口径。
+    if 0 <= t_idx < len(targets):
+        target = targets[t_idx]
+    else:
+        target = pick_target(targets, run_idx)
+    log("RUN half=%s shard=%d/%d t=%d target_uid=%s song=%s plays=%d (%d 个目标)"
+        % (half, shard_i, shard_n, t_idx, mask_uid(target["uid"]), target["song"], plays_n, len(targets)))
 
     listeners = fetch_listeners([t["uid"] for t in targets])
     sub = listeners[0::2] if half == "A" else listeners[1::2]
@@ -351,8 +360,11 @@ def main():
     mine = sub[shard_i::shard_n]
     log("POOL total=%d half=%s(%d) shard=%d/%d n=%d"
         % (len(listeners), half, len(sub), shard_i, shard_n, len(mine)))
-    if len(mine) > 8:
-        raise SystemExit("ABORT 分片过大 n=%d >8，会超 job 时限，请降低每设备播放量或扩分片" % len(mine))
+    # v2 动态分片守卫：单 job 预算 350min（21000s），每播一次按上限 68s 计（42~65 等待+请求），
+    # 留 1000s 余量 → 上限 = 20000/(plays*70)。plays=50 → cap=5~8；plays=100 → cap=2~5。
+    cap = max(1, int(20000 / (plays_n * 70)))
+    if len(mine) > cap:
+        raise SystemExit("ABORT 分片过大 n=%d > cap=%d（plays=%d），会超 job 时限，扩分片或降 plays" % (len(mine), cap, plays_n))
     if not mine:
         log("本片无设备，结束")
         return
@@ -372,14 +384,17 @@ def main():
         if k < len(mine) - 1:
             time.sleep(LISTENER_GAP)
 
+    # 2026-12-23 v2：凌晨 00:10 开闸的班次会连跑到白天，归属日期必须用开闸日（dispatch 传入
+    # RUN_DATE），不能用上报时刻现算 —— 否则跨零点的分片会记到第二天，日聚合被劈成两半。
+    run_date = os.environ.get("RUN_DATE", "").strip() or bj_now().date().isoformat()
     payload = {
-        "date": bj_now().date().isoformat(),
+        "date": run_date,
         "half": half, "run_idx": run_idx,
         "target_uid": str(target["uid"]), "target_song": str(target["song"]),
         "listeners": {"total": stat["total"], "ok": stat["ok"], "dead": stat["dead"]},
         "plays": {"sent": stat["sent"], "fail": stat["play_fail"], "codes": stat["codes"]},
         "dels": stat["dels"], "del_err": stat["del_err"],
-        "shard": shard_i, "nshards": shard_n, "test": bool(test_listeners or plays_n != PLAYS_PER_LISTENER),
+        "shard": shard_i, "nshards": shard_n, "test": bool(test_listeners or smoke),
     }
     log("SUMMARY %s" % json.dumps({k: v for k, v in payload.items() if k != "target_uid"},
                                   ensure_ascii=False))

@@ -1,22 +1,28 @@
 name: daily-audio
 
+# 2026-12-23 v2（用户拍板「跟主群一样凌晨 00:10 准点开跑，不要排队」）：
+#   GitHub schedule 弃用（实测延迟 1~8h 甚至丢班），CF worker cron 北京 00:10（UTC 16:10）
+#   直接 dispatch 本 workflow —— 准点开闸，40 分片 × 3 个被测号（t 维度）连轴依次跑完，
+#   不分班不等固定时刻。每监听号对每个被测号各播 plays 次（默认 50 → 每目标约 12500 次/天）；
+#   要加压直接 dispatch plays=100/150，不用改代码（runner 动态分片守卫会按 plays 算 job 容量）。
+#   date=开闸日归属（跨零点的分片也记到开闸日，防日聚合被劈成两半）。
 on:
-  schedule:
-    - cron: '30 1 * * *'    # 北京 09:30 → run 0
-    - cron: '0 6 * * *'     # 北京 14:00 → run 1
-    - cron: '30 11 * * *'   # 北京 19:30 → run 2
   workflow_dispatch:
     inputs:
-      run_idx:
-        description: '轮次 0/1/2（决定本轮听哪首歌）'
+      plays:
+        description: '每监听号对每个被测号的播放次数'
         required: false
-        default: '0'
+        default: '50'
+      date:
+        description: '归属日期（北京时间 YYYY-MM-DD，空=运行时现算）'
+        required: false
+        default: ''
       test_max_listeners:
-        description: '限制设备数（0=全量，冒烟用 2）'
+        description: '冒烟：限制监听号数（0=全量）'
         required: false
         default: '0'
       test_plays:
-        description: '每设备播放次数（0=50，冒烟用 3）'
+        description: '冒烟：每号播放次数（0=用 plays）'
         required: false
         default: '0'
 
@@ -28,12 +34,16 @@ jobs:
       fail-fast: false
       max-parallel: 20
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+                20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
+        t: [0, 1, 2]
     env:
       SHARD_I: ${{ matrix.shard }}
-      SHARD_N: '20'
+      SHARD_N: '40'
+      T_IDX: ${{ matrix.t }}
       REPO_HALF: ${{ vars.REPO_HALF }}
-      RUN_IDX: ${{ github.event.schedule == '30 1 * * *' && 0 || (github.event.schedule == '0 6 * * *' && 1 || (github.event.schedule == '30 11 * * *' && 2 || github.event.inputs.run_idx || 0)) }}
+      RUN_DATE: ${{ github.event.inputs.date }}
+      PLAYS: ${{ github.event.inputs.plays || '50' }}
       TEST_MAX_LISTENERS: ${{ github.event.inputs.test_max_listeners || 0 }}
       TEST_PLAYS: ${{ github.event.inputs.test_plays || 0 }}
       CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
