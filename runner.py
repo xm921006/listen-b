@@ -1,0 +1,389 @@
+# -*- coding: utf-8 -*-
+"""
+daily-audio：每日音频播放统计任务。
+
+数据面（全部运行时拉取，仓库不存任何账号数据）：
+  1. 从 D1(kv_misc.stress:targets) 读本轮目标歌单；
+  2. 从 D1(accounts) 读当日参与设备清单（isolated=1 且已过有效期的历史设备），
+     目标设备自动剔除；REPO_HALF=A/B 按序号奇偶分流，两仓合计覆盖全量；
+  3. 每台设备对目标歌曲播放 N 次（默认 50），播放口径与线上主任务一致
+     （只发 play 段，真实等待 play_cfg 下发的时长区间 + 抖动）；
+  4. 每台设备播完即清自己"最近一周"榜里目标歌的条目（eapi 协议，扫-删-回读）；
+  5. 分片汇总 POST 到 /api/stress_report 归口存储。
+
+日志脱敏：账号只打掩码（手机号前3+****，uid 前4+尾3），任何 CK 不落日志。
+"""
+import gzip
+import hashlib
+import json
+import os
+import random
+import sys
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+import requests
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad, unpad
+
+BASE_URL = "https://music.163.com"
+I3_URL = "https://interface3.music.163.com"
+
+# ---- weapi（PC 端口令）----
+_NONCE = "0CoJUm6Qyw8W8jud"
+_SECRETKEY = "TA3YiYCfY2dDJQgg"
+_VI = "0102030405060708"
+_ENCSECKEY = "84ca47bca10bad09a6b04c5c927ef077d9b9f1e37098aa3eac6ea70eb59df0aa28b691b7e75e4f1f9831754919ea784c8f74fbfadf2898b0be17849fd656060162857830e241aba44991601f137624094c114ea8d17bce815b0cd4e5b8e2fbaba978c6d1d14dc3d1faf852bdd28818031ccdaaa13a6018e1024e2aae98844210"
+PC_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+# ---- eapi（Android 口令，周榜查询/删除）----
+EAPI_KEY = b"e82ckenh8dichen8"
+EAPI_SALT = "-36cd479b6b5-"
+AND_UA = ("NeteaseMusic/9.6.35.261123203144(9006035);Dalvik/2.1.0 "
+          "(Linux; U; Android 9; 2304FPN6DG Build/PQ3A.190705.01301014)")
+
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+NOPROXY = {"http": None, "https": None}
+
+# 风控哨兵：这些业务码冒出来要计数并熔断
+RISK_CODES = {"301", "403", "460", "406"}
+RISK_ABORT_SHARD = 15          # 本片累计风控码达到该值 → 熔断停片
+PLAYS_PER_LISTENER = 50        # 每台设备对目标歌的每日播放次数（test_plays 可覆盖）
+LISTENER_GAP = 4.0             # 设备之间间隔（秒）
+DEL_GAP = 0.6                  # 每次删除间隔（秒）+ 0~0.4 抖动
+MAX_DEL_ROUNDS = 8             # 扫-删-回读最多轮数
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def mask_name(n):
+    s = str(n or "")
+    return (s[:3] + "****") if len(s) >= 5 else "***"
+
+
+def mask_uid(u):
+    s = str(u or "")
+    return (s[:4] + "**" + s[-3:]) if len(s) >= 8 else s[:2] + "**"
+
+
+def bj_now():
+    return datetime.now(timezone(timedelta(hours=8)))
+
+
+# ---------------- D1 直查（只读） ----------------
+
+def d1_query(sql, params=None, tries=4):
+    acc = os.environ["CF_ACCOUNT_ID"].strip()
+    db = os.environ["CF_D1_DB"].strip()
+    tok = os.environ["CF_D1_TOKEN"].strip()
+    body = json.dumps({"sql": sql, "params": params or []}).encode()
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(
+                "https://api.cloudflare.com/client/v4/accounts/%s/d1/database/%s/query" % (acc, db),
+                data=body, headers={"Authorization": "Bearer " + tok,
+                                    "Content-Type": "application/json"})
+            r = json.load(urllib.request.urlopen(req, timeout=30))
+            return r["result"][0]["results"]
+        except Exception as e:
+            last = e
+            time.sleep(2 + 3 * i)
+    raise RuntimeError("D1 query failed x%d: %s" % (tries, str(last)[:120]))
+
+
+def fetch_targets():
+    rows = d1_query("SELECT v FROM kv_misc WHERE k='stress:targets'")
+    if not rows:
+        raise RuntimeError("kv_misc.stress:targets 为空：先用控制台配置目标设备")
+    return json.loads(rows[0]["v"])
+
+
+def fetch_play_cfg():
+    """播放时长口径与线上主任务同源（D1 kv_misc.play_cfg），拉不到用兜底区间。"""
+    try:
+        rows = d1_query("SELECT v FROM kv_misc WHERE k='play_cfg'")
+        j = json.loads(rows[0]["v"])
+        sec = j.get("sec") or [42, 65]
+        return (int(sec[0]), int(sec[1]))
+    except Exception:
+        return (42, 65)
+
+
+def fetch_listeners(target_uids):
+    today = bj_now().date().isoformat()
+    marks = ",".join("?" for _ in target_uids)
+    sql = ("SELECT uid, name, ck FROM accounts "
+           "WHERE isolated=1 AND exp < ? AND ck IS NOT NULL AND ck <> '' "
+           "AND uid NOT IN (%s) ORDER BY uid" % marks)
+    return d1_query(sql, [today] + [str(u) for u in target_uids])
+
+
+# ---------------- weapi 客户端（播放） ----------------
+
+def _pad(s):
+    n = 16 - len(s) % 16
+    return s + chr(n) * n
+
+
+def _aes_cbc_b64(text, key):
+    c = AES.new(key.encode(), AES.MODE_CBC, _VI.encode())
+    return __import__("base64").b64encode(c.encrypt(_pad(text).encode())).decode()
+
+
+def weapi_encrypt(data):
+    text = json.dumps(data)
+    p = _aes_cbc_b64(text, _NONCE)
+    p = _aes_cbc_b64(p, _SECRETKEY)
+    return {"params": p, "encSecKey": _ENCSECKEY}
+
+
+class WebCli:
+    def __init__(self, cookie):
+        # 设备身份按 cookie 派生且永久稳定（同账号每天换新设备=最典型机器特征）
+        did = "YD-" + hashlib.md5(cookie.encode()).hexdigest()[:32]
+        self.s = requests.Session()
+        self.s.headers.update({
+            "User-Agent": PC_UA,
+            "Referer": "https://music.163.com",
+            "Origin": "https://music.163.com",
+            "Cookie": (cookie + "; deviceId=" + did + "; os=pc; appver=2.10.11.200601; "
+                       "osver=Microsoft-Windows-10-Professional-build-19045-64bit; "
+                       "channel=netease; MUSIC_A_T=1"),
+        })
+
+    def post(self, url, data):
+        try:
+            r = self.s.post(url, data=weapi_encrypt(data), timeout=30, proxies=NOPROXY)
+            return r.json()
+        except Exception as e:
+            return {"code": "net_err", "_err": str(e)[:80]}
+
+    def alive(self):
+        j = self.post(BASE_URL + "/weapi/w/nuser/account/get", {})
+        prof = j.get("profile") or {}
+        if j.get("code") == 200 and prof.get("userId"):
+            return True, "200", str(prof.get("userId") or "")
+        return False, str(j.get("code")), ""
+
+    def send_play(self, song_id, t):
+        logs = [{"action": "play", "json": {
+            "download": "0", "end": "playend", "id": str(song_id),
+            "sourceId": str(song_id), "time": str(t), "type": "song",
+            "wifi": "0", "resource": "R_SO_4_%s" % song_id,
+            "resourceid": str(song_id), "page": "playlist",
+            "is_autoplay": "0", "mainsite": "1", "mainsiteWeb": "1",
+            "content": "id=%s" % song_id}}]
+        return self.post(BASE_URL + "/weapi/feedback/weblog",
+                         {"logs": json.dumps(logs), "csrf_token": ""})
+
+
+# ---------------- eapi 客户端（周榜查询/删除） ----------------
+
+def eapi_encrypt(path, text):
+    md5 = hashlib.md5(("nobody%suse%smd5forencrypt" % (path, text)).encode()).hexdigest()
+    data = path + EAPI_SALT + text + EAPI_SALT + md5
+    return {"params": AES.new(EAPI_KEY, AES.MODE_ECB).encrypt(pad(data.encode(), 16)).hex().upper()}
+
+
+def eapi_decrypt(raw):
+    try:
+        dec = unpad(AES.new(EAPI_KEY, AES.MODE_ECB).decrypt(raw), 16)
+    except Exception:
+        return None
+    if dec[:2] == b"\x1f\x8b":
+        dec = gzip.decompress(dec)
+    return dec.decode("utf-8", "replace")
+
+
+class EapiCli:
+    def __init__(self, cookie):
+        mu = cookie.split("MUSIC_U=")[-1].split(";")[0].strip()
+        self.headers = {
+            "User-Agent": AND_UA,
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Cookie": (cookie + "; deviceId=01:db:01:dc:80:43; os=android; appver=9.6.35; "
+                       "osver=9; channel=netease; brand=Xiaomi; MOBILename=2304FPN6DG"),
+            "x-music-u": mu, "x-os": "android", "x-osver": "9", "x-appver": "9.6.35",
+        }
+
+    def post(self, url, path, text):
+        try:
+            r = requests.post(url, data=eapi_encrypt(path, text), headers=self.headers,
+                              timeout=30, proxies=NOPROXY)
+            return eapi_decrypt(r.content)
+        except Exception:
+            return None
+
+    def get_week(self, uid):
+        url = "%s/eapi/v1/play/record?uid=%s&type=1" % (I3_URL, uid)
+        text = json.dumps({"e_r": True, "header": "{}", "type": "1", "uid": str(uid)},
+                          separators=(",", ":"))
+        return self.post(url, "/api/v1/play/record", text)
+
+    def del_week(self, song_id):
+        url = "%s/eapi//play/record/empty?songId=%s&type=1" % (I3_URL, song_id)
+        text = json.dumps({"e_r": True, "header": "{}", "songId": str(song_id),
+                           "type": "1"}, separators=(",", ":"))
+        return self.post(url, "/api//play/record/empty", text)
+
+
+# ---------------- 汇报（→ worker 归口） ----------------
+
+def post_report(payload):
+    url = os.environ.get("REPORT_URL", "").strip()
+    pwd = os.environ.get("REPORT_PASS", "").strip()
+    if not url or not pwd:
+        log("WARN 无 REPORT_URL/REPORT_PASS，只打本地汇总")
+        return False
+    for i in range(3):
+        try:
+            r = requests.post(url, params={"pass": pwd}, json=payload, timeout=30,
+                              headers={"User-Agent": BROWSER_UA,
+                                       "Referer": url, "Accept": "application/json"},
+                              proxies=NOPROXY)
+            if r.status_code == 200 and r.json().get("ok"):
+                return True
+            log("WARN report http=%s %s" % (r.status_code, r.text[:120]))
+        except Exception as e:
+            log("WARN report net: %s" % str(e)[:100])
+        time.sleep(3 + 3 * i)
+    return False
+
+
+# ---------------- 主流程 ----------------
+
+def pick_target(targets, run_idx):
+    day_ord = bj_now().date().toordinal()
+    return targets[(day_ord * 3 + int(run_idx)) % len(targets)]
+
+
+def one_listener(entry, target, sec_band, plays_n, stat):
+    """单台设备：验活 → 播 N 次 → 清周榜。返回 False 表示设备已死。"""
+    uid = str(entry["uid"]).strip()
+    ck = (entry["ck"] or "").strip()
+    song = str(target["song"])
+    w = WebCli(ck)
+    ok, code, real_uid = w.alive()
+    if not ok or (real_uid and real_uid != uid):
+        stat["dead"] += 1
+        log("SKIP dead code=%s uid=%s" % (code, mask_uid(uid)))
+        return False
+    stat["ok"] += 1
+    e = EapiCli(ck)
+    sent = fails = 0
+    lo, hi = sec_band
+    consec_fail = 0
+    for i in range(plays_n):
+        t = random.randint(lo, hi)
+        time.sleep(t + random.uniform(1, 3))
+        r = w.send_play(song, t)
+        c = str(r.get("code"))
+        sent += 1
+        if c == "200":
+            consec_fail = 0
+        else:
+            fails += 1
+            consec_fail += 1
+            stat["codes"][c] = stat["codes"].get(c, 0) + 1
+            log("WARN play code=%s uid=%s i=%d" % (c, mask_uid(uid), i))
+            if consec_fail >= 5:
+                log("ABORT listener consec_fail=5 uid=%s" % mask_uid(uid))
+                break
+    stat["sent"] += sent
+    stat["play_fail"] += fails
+    # 清周榜：扫→删→回读，最多 8 轮收敛
+    dels = 0
+    for _round in range(MAX_DEL_ROUNDS):
+        try:
+            j = json.loads(e.get_week(uid) or "{}")
+        except Exception:
+            break
+        ids = [str(it["song"]["id"]) for it in (j.get("weekData") or [])
+               if isinstance(it, dict) and isinstance(it.get("song"), dict)
+               and str(it["song"].get("id")) == song]
+        if not ids:
+            break
+        for sid in ids:
+            resp = e.del_week(sid)
+            try:
+                dc = json.loads(resp or "{}").get("code")
+            except Exception:
+                dc = None
+            if dc == 200:
+                dels += 1
+            else:
+                stat["del_err"] += 1
+                log("WARN del_week code=%s uid=%s sid=%s" % (dc, mask_uid(uid), sid))
+            time.sleep(DEL_GAP + random.uniform(0, 0.4))
+    stat["dels"] += dels
+    log("DONE uid=%s sent=%d fail=%d dels=%d" % (mask_uid(uid), sent, fails, dels))
+    return True
+
+
+def main():
+    shard_i = int(os.environ.get("SHARD_I", "0"))
+    shard_n = int(os.environ.get("SHARD_N", "20"))
+    run_idx = int(os.environ.get("RUN_IDX", "0"))
+    half = os.environ.get("REPO_HALF", "A").strip().upper()
+    test_listeners = int(os.environ.get("TEST_MAX_LISTENERS", "0") or 0)
+    plays_n = int(os.environ.get("TEST_PLAYS", "0") or 0) or PLAYS_PER_LISTENER
+
+    targets = fetch_targets()
+    if not targets:
+        raise SystemExit("目标设备清单为空，结束")
+    target = pick_target(targets, run_idx)
+    log("RUN half=%s run=%d target_uid=%s song=%s (%d 个目标参与轮转)"
+        % (half, run_idx, mask_uid(target["uid"]), target["song"], len(targets)))
+
+    listeners = fetch_listeners([t["uid"] for t in targets])
+    sub = listeners[0::2] if half == "A" else listeners[1::2]
+    if test_listeners:
+        sub = sub[:test_listeners]
+    mine = sub[shard_i::shard_n]
+    log("POOL total=%d half=%s(%d) shard=%d/%d n=%d"
+        % (len(listeners), half, len(sub), shard_i, shard_n, len(mine)))
+    if len(mine) > 8:
+        raise SystemExit("ABORT 分片过大 n=%d >8，会超 job 时限，请降低每设备播放量或扩分片" % len(mine))
+    if not mine:
+        log("本片无设备，结束")
+        return
+
+    stat = {"total": len(mine), "ok": 0, "dead": 0, "sent": 0, "play_fail": 0,
+            "dels": 0, "del_err": 0, "codes": {}}
+    sec_band = fetch_play_cfg()
+    log("SEC_BAND=%s (kv_misc.play_cfg)" % (sec_band,))
+
+    risk_total = 0
+    for k, entry in enumerate(mine):
+        one_listener(entry, target, sec_band, plays_n, stat)
+        risk_total = sum(v for c, v in stat["codes"].items() if c in RISK_CODES)
+        if risk_total >= RISK_ABORT_SHARD:
+            log("ABORT_SHARD 风控码累计=%d ≥ %d，熔断停片" % (risk_total, RISK_ABORT_SHARD))
+            break
+        if k < len(mine) - 1:
+            time.sleep(LISTENER_GAP)
+
+    payload = {
+        "date": bj_now().date().isoformat(),
+        "half": half, "run_idx": run_idx,
+        "target_uid": str(target["uid"]), "target_song": str(target["song"]),
+        "listeners": {"total": stat["total"], "ok": stat["ok"], "dead": stat["dead"]},
+        "plays": {"sent": stat["sent"], "fail": stat["play_fail"], "codes": stat["codes"]},
+        "dels": stat["dels"], "del_err": stat["del_err"],
+        "shard": shard_i, "nshards": shard_n, "test": bool(test_listeners or plays_n != PLAYS_PER_LISTENER),
+    }
+    log("SUMMARY %s" % json.dumps({k: v for k, v in payload.items() if k != "target_uid"},
+                                  ensure_ascii=False))
+    post_report(payload)
+    if risk_total >= RISK_ABORT_SHARD:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
