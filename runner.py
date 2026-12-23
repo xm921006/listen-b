@@ -282,7 +282,7 @@ class WebCli:
     def send_event(self, song_id, content):
         """分享歌曲到动态（C-L2）。权威形状 Binaryify share_resource.js：POST /weapi/share/resource，
         data={type:'song', id, msg}（12-23 实测纯文字 /weapi/event/submit 404 已下架）。"""
-        return self.post(BASE_URL + "/weapi/share/resource",
+        return self.post(BASE_URL + "/weapi/share/friends/resource",
                          {"type": "song", "id": str(song_id), "msg": content, "csrf_token": ""})
 
     def follow_user(self, uid):
@@ -389,10 +389,10 @@ class EapiCli:
         """eapi 分享歌曲到动态（C-L2 主通道）。权威形状（Binaryify share_resource.js / chen310 publishEvent）：
         weapi /weapi/share/resource data={type:'song',id,msg}；eapi 对应 path=/api/share/resource。
         12-23 21:10 实测纯文字 /weapi/event/submit 404（已下架）→ L2 改「分享歌曲到动态」。"""
-        url = "%s/eapi/share/resource" % I3_URL
+        url = "%s/eapi/share/friends/resource" % I3_URL
         text = json.dumps({"type": "song", "id": str(song_id), "msg": content,
                            "e_r": True, "header": "{}"}, separators=(",", ":"))
-        raw = self.post(url, "/api/share/resource", text)
+        raw = self.post(url, "/api/share/friends/resource", text)
         if raw is None:
             return {"code": "net_err"}
         try:
