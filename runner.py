@@ -210,6 +210,9 @@ class WebCli:
     def __init__(self, cookie):
         # 设备身份按 cookie 派生且永久稳定（同账号每天换新设备=最典型机器特征）
         did = "YD-" + hashlib.md5(cookie.encode()).hexdigest()[:32]
+        # csrf_token：CK 里带 __csrf_token 就用；只有 MUSIC_U 的裸 CK 为空（weapi 允许空 csrf 的接口照常）
+        m = re.search(r"__csrf_token=([^;]+)", cookie)
+        self.csrf = m.group(1).strip() if m else ""
         self.s = requests.Session()
         self.s.headers.update({
             "User-Agent": PC_UA,
@@ -222,6 +225,9 @@ class WebCli:
 
     def post(self, url, data):
         try:
+            # weapi 约定：csrf_token 同时挂在 URL query 上（Binaryify 全接口同款形状；CK 无 csrf 时为空）
+            if "csrf_token=" not in url:
+                url = url + ("&" if "?" in url else "?") + "csrf_token=" + self.csrf
             r = self.s.post(url, data=weapi_encrypt(data), timeout=30, proxies=NOPROXY)
             return r.json()
         except Exception as e:
@@ -249,9 +255,12 @@ class WebCli:
     # 12-23 18:52 修：cloudbean/transfer/song 实测 404（endpoint 无实证）→ L1 改发评论（社区文档化接口，把握最高）。
     # 等级重排：L1 发评论 → L2 发动态 → L3 关注 → L4 私信（私信仍需单独拍板）。
     def send_comment(self, song_id, content):
-        """发歌曲评论（C-L1，社区文档化接口 /weapi/resource/comments/add）。"""
-        return self.post(BASE_URL + "/weapi/resource/comments/add",
-                         {"threadId": "R_SO_4_" + str(song_id), "content": content, "csrf_token": ""})
+        """发歌曲评论（C-L1）。Binaryify 4.x comment_add 标准形状：/weapi/resource/comments/h5，
+        t=1 发新评；参数带 pageNo/pageSize/cursor/composer。此前 /weapi/resource/comments/add 实测被静默拒（200 空 body）。"""
+        return self.post(BASE_URL + "/weapi/resource/comments/h5",
+                         {"threadId": "R_SO_4_" + str(song_id), "content": content,
+                          "t": 1, "pageNo": 1, "pageSize": 20, "cursor": "-1",
+                          "composer": json.dumps({"nocommon": 1}), "csrf_token": ""})
 
     def send_event(self, content):
         """发布文字动态（C-L2）。"""
@@ -506,8 +515,22 @@ def mode_bomb(target, stat):
     n = TIMES
     song = str(target["song"])
     if LEVEL >= 1:
+        # 评论目标：被测号目标歌可能禁评（12-23 首跑实证 2745126422 total=0 → 250×3），
+        # 250=评论被拒时自动回落到热歌榜正常歌重试一次（回落发出去的评论才算有效行为）。
+        fallback_song = None
+        if stat["acts"].get("_fallback_pool"):
+            fallback_song = stat["acts"]["_fallback_pool"]
         for i in range(n):
-            if _rec(stat, "comment", w.send_comment(song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)]), uid) in RISK_STOP:
+            r = w.send_comment(song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)])
+            c = _rec(stat, "comment", r, uid)
+            if c == "250" and not fallback_song:
+                hot = w.hot_track_ids(30)
+                if hot:
+                    fallback_song = hot[i % len(hot)]
+                    stat["acts"]["comment_fallback_song"] = fallback_song
+                    log("WARN comment 250（目标歌疑禁评）→ 回落热歌 %s" % fallback_song)
+                    c = _rec(stat, "comment", w.send_comment(fallback_song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)]), uid)
+            if c in RISK_STOP:
                 return
             time.sleep(random.uniform(2, 4))
     if LEVEL >= 2:
