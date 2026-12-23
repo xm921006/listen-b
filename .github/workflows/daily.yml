@@ -27,6 +27,26 @@ on:
         description: 'B组时长造假：等待区间秒（lo-hi，如 1-3；空=用 play_cfg）'
         required: false
         default: ''
+      group:
+        description: 'C/D/E 组：bomb=行为轰炸 multiip=多IP edge=300首边界（空=播放班A/B）'
+        required: false
+        default: ''
+      level:
+        description: 'C组危险级 1~4（1云贝推歌 2发动态 3关注+评论 4私信）'
+        required: false
+        default: '1'
+      times:
+        description: 'C组每级行为数 / D组出口轮数'
+        required: false
+        default: '5'
+      songs:
+        description: 'E组灌歌数（300+ 测边界）'
+        required: false
+        default: '320'
+      t_idx:
+        description: 'C/D/E 选被测号序号（-1=轮转；纪律：首跑指定单号）'
+        required: false
+        default: '-1'
       test_max_listeners:
         description: '冒烟：限制监听号数（0=全量）'
         required: false
@@ -38,6 +58,7 @@ on:
 
 jobs:
   listen:
+    if: ${{ github.event.inputs.group == '' || github.event.inputs.group == 'play' }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
@@ -58,6 +79,34 @@ jobs:
       WAIT: ${{ github.event.inputs.wait || '' }}
       TEST_MAX_LISTENERS: ${{ github.event.inputs.test_max_listeners || 0 }}
       TEST_PLAYS: ${{ github.event.inputs.test_plays || 0 }}
+      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      CF_D1_DB: ${{ secrets.CF_D1_DB }}
+      CF_D1_TOKEN: ${{ secrets.CF_D1_TOKEN }}
+      REPORT_URL: ${{ secrets.REPORT_URL }}
+      REPORT_PASS: ${{ secrets.REPORT_PASS }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install --quiet requests pycryptodome
+      - run: python runner.py
+
+  # 阶段2·C/D/E：单 job 模式班（行为轰炸/多IP/300首边界），对 1 个被测号执行
+  mode:
+    if: ${{ github.event.inputs.group == 'bomb' || github.event.inputs.group == 'multiip' || github.event.inputs.group == 'edge' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SHARD_I: '0'
+      SHARD_N: '1'
+      T_IDX: ${{ github.event.inputs.t_idx || '-1' }}
+      REPO_HALF: ${{ vars.REPO_HALF }}
+      RUN_DATE: ${{ github.event.inputs.date }}
+      GROUP: ${{ github.event.inputs.group }}
+      LEVEL: ${{ github.event.inputs.level || '1' }}
+      TIMES: ${{ github.event.inputs.times || '5' }}
+      SONGS: ${{ github.event.inputs.songs || '320' }}
       CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
       CF_D1_DB: ${{ secrets.CF_D1_DB }}
       CF_D1_TOKEN: ${{ secrets.CF_D1_TOKEN }}
