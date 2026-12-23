@@ -255,12 +255,17 @@ class WebCli:
     # 12-23 18:52 修：cloudbean/transfer/song 实测 404（endpoint 无实证）→ L1 改发评论（社区文档化接口，把握最高）。
     # 等级重排：L1 发评论 → L2 发动态 → L3 关注 → L4 私信（私信仍需单独拍板）。
     def send_comment(self, song_id, content):
-        """发歌曲评论（C-L1）。Binaryify 4.x comment_add 标准形状：/weapi/resource/comments/h5，
-        t=1 发新评；参数带 pageNo/pageSize/cursor/composer。此前 /weapi/resource/comments/add 实测被静默拒（200 空 body）。"""
-        return self.post(BASE_URL + "/weapi/resource/comments/h5",
-                         {"threadId": "R_SO_4_" + str(song_id), "content": content,
-                          "t": 1, "pageNo": 1, "pageSize": 20, "cursor": "-1",
-                          "composer": json.dumps({"nocommon": 1}), "csrf_token": ""})
+        """发歌曲评论（C-L1）。Binaryify comment.js 权威形状：POST /weapi/resource/comments/add，
+        t=字符串'add'（非数字）；cookie 强制 os=android（os=pc+裸 MUSIC_U 会被静默拒 200 空响应，12-23 实证）。"""
+        # 临时换 os=android 发评论，发完还原（本类无并发线程）
+        old_cookie = self.s.headers["Cookie"]
+        self.s.headers["Cookie"] = old_cookie.replace("os=pc", "os=android")
+        try:
+            r = self.post(BASE_URL + "/weapi/resource/comments/add",
+                          {"threadId": "R_SO_4_" + str(song_id), "content": content, "csrf_token": ""})
+        finally:
+            self.s.headers["Cookie"] = old_cookie
+        return r
 
     def send_event(self, content):
         """发布文字动态（C-L2）。"""
