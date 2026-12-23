@@ -175,7 +175,14 @@ class RelayCli:
                                     "body": weapi_encrypt(data)},
                               headers={"User-Agent": BROWSER_UA, "Referer": self.base},
                               timeout=30, proxies=NOPROXY)
-            return r.json()
+            j = r.json()
+            # relay 返回 {ok, status, json:<网易原始响应>} → 解包内层，code 缺失时用 HTTP status
+            inner = j.get("json")
+            if isinstance(inner, dict):
+                if inner.get("code") is None:
+                    inner = dict(inner, code=str(j.get("status") or "relay_no_code"))
+                return inner
+            return {"code": "relay_bad_resp", "_err": str(j)[:80]}
         except Exception as e:
             return {"code": "relay_err", "_err": str(e)[:80]}
 
@@ -239,10 +246,12 @@ class WebCli:
                          {"logs": json.dumps(logs), "csrf_token": ""})
 
     # ---- 2026-12-23 阶段2·C/D/E 组：被测号行为接口（C 组轰炸用；内容一律中性，测频率不测营销话术）----
-    def cloudbean_push(self, song_id):
-        """云贝推歌（C-L1 低危）。"""
-        return self.post(BASE_URL + "/weapi/cloudbean/transfer/song",
-                         {"songId": str(song_id), "reason": "好听", "csrf_token": ""})
+    # 12-23 18:52 修：cloudbean/transfer/song 实测 404（endpoint 无实证）→ L1 改发评论（社区文档化接口，把握最高）。
+    # 等级重排：L1 发评论 → L2 发动态 → L3 关注 → L4 私信（私信仍需单独拍板）。
+    def send_comment(self, song_id, content):
+        """发歌曲评论（C-L1，社区文档化接口 /weapi/resource/comments/add）。"""
+        return self.post(BASE_URL + "/weapi/resource/comments/add",
+                         {"threadId": "R_SO_4_" + str(song_id), "content": content, "csrf_token": ""})
 
     def send_event(self, content):
         """发布文字动态（C-L2）。"""
@@ -253,11 +262,6 @@ class WebCli:
         """关注用户（C-L3，目标从真实号池里选）。"""
         return self.post(BASE_URL + "/weapi/user/follow/%s" % uid,
                          {"userId": str(uid), "csrf_token": ""})
-
-    def send_comment(self, song_id, content):
-        """发歌曲评论（C-L3）。"""
-        return self.post(BASE_URL + "/weapi/v1/resource/comments/R_SO_4_%s" % song_id,
-                         {"commentId": "0", "content": content, "csrf_token": ""})
 
     def send_msg(self, to_uid, content):
         """发私信（C-L4 最高危——接口把握中等，LEVEL=4 前须用户单独拍板）。"""
@@ -503,7 +507,7 @@ def mode_bomb(target, stat):
     song = str(target["song"])
     if LEVEL >= 1:
         for i in range(n):
-            if _rec(stat, "cloudbean", w.cloudbean_push(song), uid) in RISK_STOP:
+            if _rec(stat, "comment", w.send_comment(song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)]), uid) in RISK_STOP:
                 return
             time.sleep(random.uniform(2, 4))
     if LEVEL >= 2:
@@ -546,8 +550,11 @@ def mode_multiip(target, stat):
     stat["ok"] += 1
     for i in range(TIMES):
         src = "gh" if i % 2 == 0 else "cf"
+        # 12-23 18:52 修：gh 直连走 WebCli.post 需要完整 URL（此前少拼 BASE_URL → MissingSchema net_err）；
+        # cf 出口走 RelayCli.post 收相对 path。
+        path = "/weapi/w/nuser/account/get"
         cli = direct if src == "gh" else relay
-        r = cli.post("/weapi/w/nuser/account/get", {})
+        r = cli.post(BASE_URL + path, {}) if src == "gh" else cli.post(path, {})
         c = _rec(stat, "ip_" + src, r, uid)
         if c in RISK_STOP:
             log("ABORT multiip risk code=%s uid=%s src=%s round=%d" % (c, mask_uid(uid), src, i))
@@ -646,7 +653,9 @@ def main():
             "dels": 0, "del_err": 0,
             "ext": json.dumps({"group": GROUP, "level": LEVEL, "times": TIMES,
                                "songs": SONGS, "acts": stat["acts"]}, ensure_ascii=False),
-            "shard": shard_i, "nshards": shard_n, "test": smoke,
+            # 12-23 18:52 修：mode 班 shard 用组名（不再共用 0）——shard 是 TEXT 主键成分，
+            # 三班同 (day,target,half,0) 会 ON CONFLICT 互相覆盖（首跑实证：只剩 edge 一行）。
+            "shard": GROUP, "nshards": shard_n, "test": smoke,
         }
         log("SUMMARY %s" % json.dumps({k: v for k, v in payload.items()
                                        if k not in ("target_uid", "ext")}, ensure_ascii=False))
