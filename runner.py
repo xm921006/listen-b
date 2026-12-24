@@ -68,6 +68,11 @@ GROUP = (os.environ.get("GROUP") or "play").strip().lower()
 LEVEL = max(1, min(4, int(os.environ.get("LEVEL", "1") or 1)))
 TIMES = max(1, min(60, int(os.environ.get("TIMES", "5") or 5)))
 SONGS = max(1, min(400, int(os.environ.get("SONGS", "320") or 320)))
+# 2026-12-24 16:40 极限测试：行为组动作间隔可被 agent 覆盖（默认值与旧口径一致，GitHub 工作流不受影响）
+BOMB_SLEEP = (2.0, 4.0)
+BOMB_MSG_SLEEP = (3.0, 6.0)
+MULTIIP_SLEEP = (1.5, 3.0)
+EDGE_SLEEP = (1.0, 2.0)
 HOT_PLAYLIST_ID = "3778678"    # 云音乐热歌榜（歌源，400 首）
 
 
@@ -644,39 +649,39 @@ def mode_bomb(target, stat):
                     c = bomb_comment(w, e, fallback_song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)], stat, uid)
             if c in RISK_STOP:
                 return
-            time.sleep(random.uniform(2, 4))
+            time.sleep(random.uniform(BOMB_SLEEP[0], BOMB_SLEEP[1]))
         # 12-23 21:00 加：点赞（红心）+ 收藏歌单——用户点名的行为面，同 eapi 优先/weapi 回落模式。
         # 点赞对象=目标歌（禁评歌照样可红心，正好双测）；收藏对象=热歌榜歌单（重复收藏的拒绝码如实记录）。
         for i in range(n):
             if bomb_like(w, e, song, stat, uid) in RISK_STOP:
                 return
-            time.sleep(random.uniform(2, 4))
+            time.sleep(random.uniform(BOMB_SLEEP[0], BOMB_SLEEP[1]))
         for i in range(n):
             if bomb_sub(w, e, HOT_PLAYLIST_ID, stat, uid) in RISK_STOP:
                 return
-            time.sleep(random.uniform(2, 4))
+            time.sleep(random.uniform(BOMB_SLEEP[0], BOMB_SLEEP[1]))
     if LEVEL >= 2:
         for i in range(n):
             if bomb_share(w, e, song, EVENT_TEXTS[i % len(EVENT_TEXTS)], stat, uid) in RISK_STOP:
                 return
-            time.sleep(random.uniform(2, 4))
+            time.sleep(random.uniform(BOMB_SLEEP[0], BOMB_SLEEP[1]))
     if LEVEL >= 3:
         for i in range(n):
             tu = pool[i % len(pool)] if pool else ""
             if tu:
                 if _rec(stat, "follow", w.follow_user(tu), uid) in RISK_STOP:
                     return
-                time.sleep(random.uniform(2, 4))
+                time.sleep(random.uniform(BOMB_SLEEP[0], BOMB_SLEEP[1]))
             if bomb_comment(w, e, song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)], stat, uid) in RISK_STOP:
                 return
-            time.sleep(random.uniform(2, 4))
+            time.sleep(random.uniform(BOMB_SLEEP[0], BOMB_SLEEP[1]))
     if LEVEL >= 4:
         for i in range(n):
             tu = pool[(i + 7) % len(pool)] if pool else ""
             if tu:
                 if _rec(stat, "msg", w.send_msg(tu, MSG_TEXTS[i % len(MSG_TEXTS)]), uid) in RISK_STOP:
                     return
-                time.sleep(random.uniform(3, 6))
+                time.sleep(random.uniform(BOMB_MSG_SLEEP[0], BOMB_MSG_SLEEP[1]))
     log("DONE bomb uid=%s level=%d sent=%d fail=%d" % (mask_uid(uid), LEVEL, stat["sent"], stat["play_fail"]))
 
 
@@ -704,7 +709,7 @@ def mode_multiip(target, stat):
         if c in RISK_STOP:
             log("ABORT multiip risk code=%s uid=%s src=%s round=%d" % (c, mask_uid(uid), src, i))
             return
-        time.sleep(random.uniform(1.5, 3))
+        time.sleep(random.uniform(MULTIIP_SLEEP[0], MULTIIP_SLEEP[1]))
     log("DONE multiip uid=%s rounds=%d gh=%s cf=%s" % (
         mask_uid(uid), TIMES,
         json.dumps(stat["acts"].get("ip_gh", {}).get("codes", {})),
@@ -743,7 +748,7 @@ def mode_edge(target, stat):
             if c in RISK_STOP:
                 log("ABORT edge risk code=%s uid=%s i=%d" % (c, mask_uid(uid), i))
                 break
-        time.sleep(random.uniform(1, 2))
+        time.sleep(random.uniform(EDGE_SLEEP[0], EDGE_SLEEP[1]))
     stat["acts"]["edge"] = {"ok": stat["sent"] - stat["play_fail"], "fail": stat["play_fail"],
                             "first300": bucket["first300"], "after300": bucket["after300"]}
     log("DONE edge uid=%s sent=%d first300=%s after300=%s" % (
