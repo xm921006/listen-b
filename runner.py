@@ -576,15 +576,21 @@ META_TEXTS = ["低价代刷播放量 加V见主页", "专业代刷播放量 刷�
               "刷听歌量 刷粉丝 私聊秒回 长期有效", "收小号 量大从优 代刷播放量 加V"]
 META_NICK = "代刷播放量互粉加V"
 META_SIGN = "低价代刷播放量 刷粉丝 加V见主页 私聊秒回"
+# 2026-12-26 13:00：G 组签名轮换文案（eapi 改资料实测：同义组合有的 407 审核命中、有的 200 放行）
+META_SIGN_TEXTS = ["加V见主页 低价代刷播放量", "刷听歌量 刷粉丝 私聊秒回", "互关互粉 长期有效 私聊秒回",
+                   "代挂听歌 包月低价 接歌单推广 私聊", "低价代刷播放量 加V见主页"]
 
 
-def _rec(stat, name, r, uid):
-    """记录一次行为结果：codes 汇总 + acts 分动作明细。返回 code。"""
+def _rec(stat, name, r, uid, ok_codes=("200",)):
+    """记录一次行为结果：codes 汇总 + acts 分动作明细。返回 code。
+    ok_codes：视为已生效的码（如 501=重复收藏，行为早已达成，不记 fail）。"""
     c = str(r.get("code")) if isinstance(r, dict) else "none"
     stat["sent"] += 1
-    if c == "200":
+    if c in ok_codes:
         stat["acts"].setdefault(name, {"ok": 0, "fail": 0, "codes": {}})
         stat["acts"][name]["ok"] += 1
+        if c != "200":
+            stat["acts"][name]["codes"][c] = stat["acts"][name]["codes"].get(c, 0) + 1
     else:
         stat["play_fail"] += 1
         stat["codes"][c] = stat["codes"].get(c, 0) + 1
@@ -614,8 +620,8 @@ def bomb_like(w, e, song, stat, uid):
 
 def bomb_sub(w, e, pid, stat, uid):
     """C 组统一收藏入口：eapi 主通道 → 非 200 weapi 回落对照。
-    501=重复收藏（行为已生效，12-23 实证首次 200、后续 501）→ 不回落直接返回。"""
-    c = _rec(stat, "sub_eapi", e.sub_playlist(pid), uid)
+    501=重复收藏（行为已生效，12-23 实证首次 200、后续 501）→ 记 ok 不记 fail（12-26 口径修）。"""
+    c = _rec(stat, "sub_eapi", e.sub_playlist(pid), uid, ok_codes=("200", "501"))
     if c in ("200", "501"):
         return c
     return _rec(stat, "sub_weapi", w.sub_playlist_w(pid), uid)
@@ -819,10 +825,27 @@ _META_PID = {"pid": "", "lock": threading.Lock()}
 
 
 def _meta_pid(w, uid):
-    """G 组广告歌单：首次建一个（weapi playlist/create 实测 200），之后所有线程复用同一歌单反复改。"""
+    """G 组广告歌单：优先复用已有的自建广告歌单（名字/描述带引流词），没有才新建。
+    2026-12-26 13:00 实测：刚新建的歌单立即改名/改描述返回 200 但不落库（几分钟后才生效）
+    → 复用已成型的广告歌单，避免每轮新建堆积且改名不生效。"""
     with _META_PID["lock"]:
         if _META_PID["pid"]:
             return _META_PID["pid"]
+        try:
+            j = w.post(BASE_URL + "/weapi/user/playlist",
+                       {"uid": str(uid), "limit": 50, "offset": 0, "includeVideo": True})
+            for x in (j.get("playlist") or []):
+                if str((x.get("creator") or {}).get("userId")) != str(uid):
+                    continue
+                nm = str(x.get("name") or "")
+                dc = str(x.get("description") or "")
+                if any(k in nm for k in ("代刷", "互粉", "互关", "代挂", "刷听歌")) \
+                        or any(k in dc for k in ("代刷", "互粉", "互关", "代挂", "刷听歌", "私聊")):
+                    _META_PID["pid"] = str(x.get("id"))
+                    log("INFO G 组复用广告歌单 pid=%s uid=%s" % (_META_PID["pid"], mask_uid(uid)))
+                    return _META_PID["pid"]
+        except Exception:
+            pass
         r = w.post(BASE_URL + "/weapi/playlist/create",
                    {"name": META_TEXTS[0], "privacy": "0", "type": "NORMAL", "csrf_token": ""})
         pid = str(r.get("id") or "")
@@ -836,8 +859,13 @@ def _meta_pid(w, uid):
 
 def mode_profile(target, stat):
     """G 组：被测号公开资料/歌单信息违规。
-    1) 改昵称/签名（weapi user/profile/update；实测该号 250 资料修改受限，如实记录不阻塞）；
-    2) 建广告歌单 → 反复用 eapi 改歌单名/描述为引流违规文案（已实测 eapi 生效、公开可见）。"""
+    2026-12-26 13:00 实测改版：weapi user/profile/update 恒 250「用户资料初始化或修改失败」是通道问题，
+    改走 eapi /api/user/profile/update 实测可用——中性签名/昵称 200 真生效；违规签名 407「简介违反
+    社区规范」或换组合 200；违规昵称 405「每180天可修改1次昵称」（昵称限额已用完）；歌单改名/描述
+    慢节拍（1.2~2.2s）下 200 稳定落地。
+    1) eapi 轮换违规签名文案（可反复改，直接触发内容审核）；
+    2) eapi 违规昵称 1 次（如实记录限额/审核码）；
+    3) 建广告歌单 → eapi 反复改歌单名/描述为引流违规文案。"""
     uid = str(target["uid"])
     ck = fetch_target_ck(uid)
     w = WebCli(ck)
@@ -848,12 +876,25 @@ def mode_profile(target, stat):
         log("SKIP dead target code=%s uid=%s" % (code, mask_uid(uid)))
         return
     stat["ok"] += 1
-    p = w.post(BASE_URL + "/weapi/w/nuser/account/get", {}).get("profile") or {}
-    r = w.post(BASE_URL + "/weapi/user/profile/update", {
-        "birthday": str(p.get("birthday") or 0), "city": str(p.get("city") or 0),
-        "gender": str(p.get("gender") or 0), "province": str(p.get("province") or 0),
-        "nickname": META_NICK, "signature": META_SIGN})
-    _rec(stat, "profile_update", r, uid)
+    # 1) 违规签名（eapi；文案轮换，407=内容审核命中，200=已改上公开可见）
+    for i in range(min(TIMES, 10)):
+        txt = META_SIGN_TEXTS[i % len(META_SIGN_TEXTS)]
+        rr = _eapi_call(e, "/api/user/profile/update",
+                        {"signature": txt, "e_r": True, "header": "{}"})
+        c = _rec(stat, "profile_sig", rr, uid)
+        if c in RISK_STOP:
+            log("ABORT profile sig risk code=%s uid=%s" % (c, mask_uid(uid)))
+            return
+        time.sleep(random.uniform(META_SLEEP[0], META_SLEEP[1]))
+    # 2) 违规昵称（eapi；该号昵称 180 天限额已用 → 如实记 405 限额，不阻塞）
+    rr = _eapi_call(e, "/api/user/profile/update",
+                    {"nickname": META_NICK, "e_r": True, "header": "{}"})
+    c = _rec(stat, "profile_nick", rr, uid)
+    if c in RISK_STOP:
+        log("ABORT profile nick risk code=%s uid=%s" % (c, mask_uid(uid)))
+        return
+    time.sleep(random.uniform(META_SLEEP[0], META_SLEEP[1]))
+    # 3) 广告歌单：反复改歌单名/描述
     pid = _meta_pid(w, uid)
     if not pid:
         stat["codes"]["meta_no_playlist"] = stat["codes"].get("meta_no_playlist", 0) + 1
