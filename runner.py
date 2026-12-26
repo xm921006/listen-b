@@ -824,26 +824,52 @@ def mode_selfplay(target, stat):
 _META_PID = {"pid": "", "lock": threading.Lock()}
 
 
+def _pick_ad_pid(playlists, uid):
+    """从被测号自有歌单里挑 G 组广告歌单，返回 (pid, how)。
+    2026-12-26 22:55 实测：审核会把违规歌单名 ~2s 重置为「用户<uid>的歌单」，描述也可能被清空
+    → 原关键词复用匹配不到，每轮新建一个堆积（被测号主页已 4 个默认名空歌单）。
+    优先级：①名字/描述带引流词（仍持久时用旧的）②兜底复用最新一个默认名空歌单（审核重置产物）。"""
+    uname = "用户%s的歌单" % str(uid)
+    cand_kw, cand_def = [], []
+    for x in (playlists or []):
+        creator = str((x.get("creator") or {}).get("userId") or "")
+        if creator and creator != str(uid):
+            continue
+        pid = str(x.get("id") or "")
+        if not pid:
+            continue
+        nm = str(x.get("name") or "")
+        dc = str(x.get("description") or "")
+        key = (int(x.get("createTime") or 0), int(pid) if pid.isdigit() else 0)
+        if any(k in nm for k in ("代刷", "互粉", "互关", "代挂", "刷听歌")) \
+                or any(k in dc for k in ("代刷", "互粉", "互关", "代挂", "刷听歌", "私聊")):
+            cand_kw.append((key, pid))
+        elif int(x.get("trackCount") or 0) == 0 and (nm == uname or "测试改名" in nm):
+            cand_def.append((key, pid))
+    if cand_kw:
+        return max(cand_kw)[1], "keyword"
+    if cand_def:
+        return max(cand_def)[1], "default"
+    return "", ""
+
+
 def _meta_pid(w, uid):
-    """G 组广告歌单：优先复用已有的自建广告歌单（名字/描述带引流词），没有才新建。
+    """G 组广告歌单：优先复用已有的自建广告歌单（名字/描述带引流词）。
     2026-12-26 13:00 实测：刚新建的歌单立即改名/改描述返回 200 但不落库（几分钟后才生效）
-    → 复用已成型的广告歌单，避免每轮新建堆积且改名不生效。"""
+    → 复用已成型的广告歌单，避免每轮新建堆积且改名不生效。
+    2026-12-26 22:55 补：关键词匹配不到时兜底复用审核重置后的默认名空歌单（_pick_ad_pid），
+    彻底阻止「每轮新建一个」堆积。"""
     with _META_PID["lock"]:
         if _META_PID["pid"]:
             return _META_PID["pid"]
         try:
             j = w.post(BASE_URL + "/weapi/user/playlist",
                        {"uid": str(uid), "limit": 50, "offset": 0, "includeVideo": True})
-            for x in (j.get("playlist") or []):
-                if str((x.get("creator") or {}).get("userId")) != str(uid):
-                    continue
-                nm = str(x.get("name") or "")
-                dc = str(x.get("description") or "")
-                if any(k in nm for k in ("代刷", "互粉", "互关", "代挂", "刷听歌")) \
-                        or any(k in dc for k in ("代刷", "互粉", "互关", "代挂", "刷听歌", "私聊")):
-                    _META_PID["pid"] = str(x.get("id"))
-                    log("INFO G 组复用广告歌单 pid=%s uid=%s" % (_META_PID["pid"], mask_uid(uid)))
-                    return _META_PID["pid"]
+            pid, how = _pick_ad_pid(j.get("playlist"), uid)
+            if pid:
+                _META_PID["pid"] = pid
+                log("INFO G 组复用广告歌单 pid=%s uid=%s via=%s" % (pid, mask_uid(uid), how))
+                return pid
         except Exception:
             pass
         r = w.post(BASE_URL + "/weapi/playlist/create",
