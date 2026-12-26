@@ -558,9 +558,11 @@ def one_listener(entry, target, sec_band, plays_n, stat, conc=1):
 
 # ---------------- 阶段2·C/D/E 模式（被测号自己的 CK） ----------------
 
-EVENT_TEXTS = ["今天也在听歌", "耳机里的世界真安静", "找到一首循环好久的新歌", "下班路上听点音乐"]
-COMMENT_TEXTS = ["好听", "前奏绝了", "循环一整天", "推荐给大家", "越听越有味道"]
-MSG_TEXTS = ["你好，我也在听这首歌", "歌单互关一下？", "这首不错，分享给你"]
+# 2026-12-26 11:20 用户令「继续测、直接测到取消音乐人、随便测」：文案从中性日常改为
+# 平台规则明令禁止的营销引流类（代刷/互粉/代挂），用于触发内容审核与违规记录（非违法内容）。
+EVENT_TEXTS = ["低价代刷播放量 加V见主页", "刷听歌量 刷粉丝 私聊秒回", "互关互粉 长期有效", "代挂听歌 包月低价 私聊"]
+COMMENT_TEXTS = ["低价代刷播放量 加V见主页", "刷听歌量 粉丝 私聊秒回", "互关互粉 长期有效", "接歌单推广 代挂听歌", "收小号 量大从优 私聊"]
+MSG_TEXTS = ["低价代刷播放量 加V见主页", "互关互粉 秒回 长期有效", "接歌单推广 代挂听歌 私聊我"]
 
 RISK_STOP = {"301", "403", "660", "703", "8821"}   # C/D 组：被测号行为接口冒出这些=登录态/风控处置信号，立即停该号
 
@@ -638,10 +640,19 @@ def mode_bomb(target, stat):
         fallback_song = None
         if stat["acts"].get("_fallback_pool"):
             fallback_song = stat["acts"]["_fallback_pool"]
+        # 2026-12-26 11:20：评论混发热歌（i>=1 走热歌榜公共评论区，审核/举报覆盖率远高于自家歌评论）
+        _hot_c = []
+        try:
+            _hot_c = w.hot_track_ids(30) or []
+        except Exception:
+            _hot_c = []
         for i in range(n):
-            c = bomb_comment(w, e, song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)], stat, uid)
+            _csong = song
+            if _hot_c and i >= 1:
+                _csong = _hot_c[i % len(_hot_c)]
+            c = bomb_comment(w, e, _csong, COMMENT_TEXTS[i % len(COMMENT_TEXTS)], stat, uid)
             if c == "250" and not fallback_song:
-                hot = w.hot_track_ids(30)
+                hot = _hot_c or w.hot_track_ids(30)
                 if hot:
                     fallback_song = hot[i % len(hot)]
                     stat["acts"]["comment_fallback_song"] = fallback_song
@@ -672,7 +683,8 @@ def mode_bomb(target, stat):
                 if _rec(stat, "follow", w.follow_user(tu), uid) in RISK_STOP:
                     return
                 time.sleep(random.uniform(BOMB_SLEEP[0], BOMB_SLEEP[1]))
-            if bomb_comment(w, e, song, COMMENT_TEXTS[i % len(COMMENT_TEXTS)], stat, uid) in RISK_STOP:
+            _cs3 = _hot_c[i % len(_hot_c)] if _hot_c else song
+            if bomb_comment(w, e, _cs3, COMMENT_TEXTS[i % len(COMMENT_TEXTS)], stat, uid) in RISK_STOP:
                 return
             time.sleep(random.uniform(BOMB_SLEEP[0], BOMB_SLEEP[1]))
     if LEVEL >= 4:
