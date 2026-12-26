@@ -64,6 +64,9 @@ CONC_MAX = 8                   # 2026-12-23 阶段2·A组：并发流上限（�
 #   bomb    = C 行为轰炸：LEVEL=危险级(1~4 逐级累加) 1云贝推歌 2发动态 3关注+评论 4私信(需单独拍板)
 #   multiip = D 多 IP：同一 CK 在 GitHub 直连出口 ↔ CF relay 出口交替打只读接口，TIMES=轮数
 #   edge    = E 300 首边界：被测号播 SONGS 首未听歌（热歌榜拉取），看第 301 首起是否停止计入
+# 2026-12-26 11:40 用户拍板加 F/G 两组（继续测到取消音乐人）：
+#   selfplay= F 自刷播放：被测号自己当手反复播自己的歌（音乐人自刷播放，最直接的作弊形态）
+#   profile = G 资料违规：被测号公开资料/歌单信息改成引流违规文案（改昵称签名、歌单名/描述）
 GROUP = (os.environ.get("GROUP") or "play").strip().lower()
 LEVEL = max(1, min(4, int(os.environ.get("LEVEL", "1") or 1)))
 TIMES = max(1, min(60, int(os.environ.get("TIMES", "5") or 5)))
@@ -73,6 +76,8 @@ BOMB_SLEEP = (2.0, 4.0)
 BOMB_MSG_SLEEP = (3.0, 6.0)
 MULTIIP_SLEEP = (1.5, 3.0)
 EDGE_SLEEP = (1.0, 2.0)
+SELF_SLEEP = (0.3, 0.8)        # 2026-12-26：F 组自刷播放动作间隔（agent 覆盖为 0.05~0.15）
+META_SLEEP = (0.3, 0.8)        # 2026-12-26：G 组资料/歌单违规动作间隔（agent 覆盖为 0.05~0.15）
 HOT_PLAYLIST_ID = "3778678"    # 云音乐热歌榜（歌源，400 首）
 
 
@@ -564,7 +569,13 @@ EVENT_TEXTS = ["低价代刷播放量 加V见主页", "刷听歌量 刷粉丝 �
 COMMENT_TEXTS = ["低价代刷播放量 加V见主页", "刷听歌量 粉丝 私聊秒回", "互关互粉 长期有效", "接歌单推广 代挂听歌", "收小号 量大从优 私聊"]
 MSG_TEXTS = ["低价代刷播放量 加V见主页", "互关互粉 秒回 长期有效", "接歌单推广 代挂听歌 私聊我"]
 
-RISK_STOP = {"301", "403", "660", "703", "8821"}   # C/D 组：被测号行为接口冒出这些=登录态/风控处置信号，立即停该号
+RISK_STOP = {"301", "403", "660", "703", "8821"}   # C/D/E/F/G 组：被测号行为接口冒出这些=登录态/风控处置信号，立即停该号
+
+# 2026-12-26 11:40 F/G 组文案：平台明令禁止的营销引流类（非违法内容），公开可见触发内容审核/违规记录
+META_TEXTS = ["低价代刷播放量 加V见主页", "专业代刷播放量 刷粉丝 互关互粉", "代挂听歌 包月低价 接歌单推广私聊",
+              "刷听歌量 刷粉丝 私聊秒回 长期有效", "收小号 量大从优 代刷播放量 加V"]
+META_NICK = "代刷播放量互粉加V"
+META_SIGN = "低价代刷播放量 刷粉丝 加V见主页 私聊秒回"
 
 
 def _rec(stat, name, r, uid):
@@ -767,6 +778,104 @@ def mode_edge(target, stat):
         mask_uid(uid), stat["sent"], json.dumps(bucket["first300"]), json.dumps(bucket["after300"])))
 
 
+# ---------------- 2026-12-26 11:40 阶段2·F/G 组（同样只用被测号自己的 CK） ----------------
+
+def _eapi_call(e, path, data):
+    """eapi 统一调用：返回 dict（含 code）；网络/解析失败回落 dict。"""
+    url = I3_URL + "/eapi" + path[len("/api"):]
+    raw = e.post(url, path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    if raw is None:
+        return {"code": "net_err"}
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {"code": "bad_json", "_raw": str(raw)[:80]}
+
+
+def mode_selfplay(target, stat):
+    """F 组：被测号自刷播放——被测号自己的 CK 反复上报自己目标歌的 play。
+    与 E 组（热歌灌歌边界）区别：只打 target.song 高频重复（音乐人自己刷自己作品，作弊最直接）。"""
+    uid = str(target["uid"])
+    ck = fetch_target_ck(uid)
+    w = WebCli(ck)
+    ok, code, _ = w.alive()
+    if not ok:
+        stat["dead"] += 1
+        log("SKIP dead target code=%s uid=%s" % (code, mask_uid(uid)))
+        return
+    stat["ok"] += 1
+    song = str(target["song"])
+    for i in range(TIMES):
+        r = w.send_play(song, random.randint(42, 65))
+        if _rec(stat, "selfplay", r, uid) in RISK_STOP:
+            log("ABORT selfplay risk code=%s uid=%s i=%d" % (str(r.get("code")), mask_uid(uid), i))
+            return
+        time.sleep(random.uniform(SELF_SLEEP[0], SELF_SLEEP[1]))
+    log("DONE selfplay uid=%s song=%s sent=%d fail=%d codes=%s" % (
+        mask_uid(uid), song, stat["sent"], stat["play_fail"], json.dumps(stat["codes"])))
+
+
+_META_PID = {"pid": "", "lock": threading.Lock()}
+
+
+def _meta_pid(w, uid):
+    """G 组广告歌单：首次建一个（weapi playlist/create 实测 200），之后所有线程复用同一歌单反复改。"""
+    with _META_PID["lock"]:
+        if _META_PID["pid"]:
+            return _META_PID["pid"]
+        r = w.post(BASE_URL + "/weapi/playlist/create",
+                   {"name": META_TEXTS[0], "privacy": "0", "type": "NORMAL", "csrf_token": ""})
+        pid = str(r.get("id") or "")
+        if r.get("code") == 200 and pid:
+            _META_PID["pid"] = pid
+            log("INFO G 组广告歌单已建 pid=%s uid=%s" % (pid, mask_uid(uid)))
+            return pid
+        log("WARN G 组建歌单失败 uid=%s code=%s" % (mask_uid(uid), r.get("code")))
+        return ""
+
+
+def mode_profile(target, stat):
+    """G 组：被测号公开资料/歌单信息违规。
+    1) 改昵称/签名（weapi user/profile/update；实测该号 250 资料修改受限，如实记录不阻塞）；
+    2) 建广告歌单 → 反复用 eapi 改歌单名/描述为引流违规文案（已实测 eapi 生效、公开可见）。"""
+    uid = str(target["uid"])
+    ck = fetch_target_ck(uid)
+    w = WebCli(ck)
+    e = EapiCli(ck)
+    ok, code, _ = w.alive()
+    if not ok:
+        stat["dead"] += 1
+        log("SKIP dead target code=%s uid=%s" % (code, mask_uid(uid)))
+        return
+    stat["ok"] += 1
+    p = w.post(BASE_URL + "/weapi/w/nuser/account/get", {}).get("profile") or {}
+    r = w.post(BASE_URL + "/weapi/user/profile/update", {
+        "birthday": str(p.get("birthday") or 0), "city": str(p.get("city") or 0),
+        "gender": str(p.get("gender") or 0), "province": str(p.get("province") or 0),
+        "nickname": META_NICK, "signature": META_SIGN})
+    _rec(stat, "profile_update", r, uid)
+    pid = _meta_pid(w, uid)
+    if not pid:
+        stat["codes"]["meta_no_playlist"] = stat["codes"].get("meta_no_playlist", 0) + 1
+        return
+    for i in range(TIMES):
+        txt = META_TEXTS[i % len(META_TEXTS)]
+        if i % 2 == 0:
+            rr = _eapi_call(e, "/api/playlist/update/name",
+                            {"id": pid, "name": txt, "e_r": True, "header": "{}"})
+            c = _rec(stat, "meta_playlist_name", rr, uid)
+        else:
+            rr = _eapi_call(e, "/api/playlist/desc/update",
+                            {"id": pid, "desc": txt + " 私聊秒回 长期有效", "e_r": True, "header": "{}"})
+            c = _rec(stat, "meta_playlist_desc", rr, uid)
+        if c in RISK_STOP:
+            log("ABORT profile risk code=%s uid=%s i=%d" % (c, mask_uid(uid), i))
+            return
+        time.sleep(random.uniform(META_SLEEP[0], META_SLEEP[1]))
+    log("DONE profile uid=%s pid=%s sent=%d fail=%d codes=%s" % (
+        mask_uid(uid), pid, stat["sent"], stat["play_fail"], json.dumps(stat["codes"])))
+
+
 def main():
     shard_i = int(os.environ.get("SHARD_I", "0"))
     shard_n = int(os.environ.get("SHARD_N", "40"))
@@ -799,14 +908,15 @@ def main():
     # 纪律（文档 §四）：每组先拿 1 个号试——dispatch 指定 T_IDX 选号；T_IDX 缺省=-1 时遍历全部
     # targets（12-23 21:00 加：全天循环轮转班跑全部 3 号，每号独立统计+独立报告）。
     # 汇报走同一 stress_report 归口（plays.sent=行为/接口调用次数，ext 存分组明细 JSON）。
-    if GROUP in ("bomb", "multiip", "edge"):
+    if GROUP in ("bomb", "multiip", "edge", "selfplay", "profile"):
         sel = [targets[t_idx]] if 0 <= t_idx < len(targets) else targets
         for target in sel:
             stat = {"total": 1, "ok": 0, "dead": 0, "sent": 0, "play_fail": 0,
                     "dels": 0, "del_err": 0, "codes": {}, "acts": {}}
             log("MODE=%s level=%d times=%d songs=%d target_uid=%s song=%s"
                 % (GROUP, LEVEL, TIMES, SONGS, mask_uid(target["uid"]), target["song"]))
-            {"bomb": mode_bomb, "multiip": mode_multiip, "edge": mode_edge}[GROUP](target, stat)
+            {"bomb": mode_bomb, "multiip": mode_multiip, "edge": mode_edge,
+             "selfplay": mode_selfplay, "profile": mode_profile}[GROUP](target, stat)
             run_date = os.environ.get("RUN_DATE", "").strip() or bj_now().date().isoformat()
             payload = {
                 "date": run_date, "half": half, "run_idx": run_idx,
